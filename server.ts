@@ -88,7 +88,6 @@ async function handleSignin(model: any) {
 
   const keycloakParams = new URLSearchParams();
   keycloakParams.append("email", outlineUser.email);
-  logger.info(`Searching for Keycloak user with email: ${outlineUser.email}`);
   const keycloakUserRes = await keycloakRequest(`/users?${keycloakParams}`);
   
   // Improved error handling for keycloak response
@@ -121,31 +120,66 @@ async function handleSignin(model: any) {
     !outlineUserGroupsNames.includes(g)
   );
 
-  if (!groupsToCreate.length && !groupsToLeave.length && !groupsToJoin.length) {
-    logger.info(`  update user ${outlineUser.email}: no changes needed`);
-    return;
+  if (groupsToCreate.length || groupsToLeave.length || groupsToJoin.length) {
+    logger.info(
+      `  update user ${outlineUser.name} - leave (${groupsToLeave}), join (${groupsToJoin}) create (${groupsToCreate})`,
+    );
+    for (const name of groupsToCreate) {
+      try {
+        const { data } = await outlineRequest("/groups.create", { name });
+        outlineAllGroups.push(data);
+      } catch (err) {
+        logger.warn(`failed to create group ${name}: `, err);
+      }
+    }
+    for (const name of groupsToJoin) {
+      const group = outlineAllGroups.find((g) => g.name === name);
+      if (!group) throw new Error("Invalid group: " + name);
+      await outlineRequest("/groups.add_user", { id: group.id, userId });
+    }
+    for (const name of groupsToLeave) {
+      const group = outlineAllGroups.find((g) => g.name === name);
+      if (!group) throw new Error("Invalid group: " + name);
+      await outlineRequest("/groups.remove_user", { id: group.id, userId });
+    }
+  } else {
+    logger.info(`  update user ${outlineUser.email}: no group changes needed`);
   }
 
-  logger.info(
-    `  update user ${outlineUser.name} - leave (${groupsToLeave}), join (${groupsToJoin}) create (${groupsToCreate})`,
-  );
-  for (const name of groupsToCreate) {
+  // Update user role based on Keycloak groups (always check on signin)
+  await updateUserRole(outlineUser, keycloakGroupsNames, userId);
+}
+
+async function updateUserRole(outlineUser: any, keycloakGroupsNames: string[], userId: string) {
+  // Read environment variables for group-to-role mappings
+  const guestGroups = (Deno.env.get("OUTLINE_GUEST_GROUPS") || "").split(",").map(g => g.trim()).filter(Boolean);
+  const viewerGroups = (Deno.env.get("OUTLINE_VIEWER_GROUPS") || "").split(",").map(g => g.trim()).filter(Boolean);
+  const editorGroups = (Deno.env.get("OUTLINE_EDITOR_GROUPS") || "").split(",").map(g => g.trim()).filter(Boolean);
+  const adminGroups = (Deno.env.get("OUTLINE_ADMIN_GROUPS") || "").split(",").map(g => g.trim()).filter(Boolean);
+
+  let targetRole = null;
+
+  // Check role priority: admin > editor > viewer > guest
+  // If user is in multiple role groups, the highest priority wins
+  if (keycloakGroupsNames.some(g => adminGroups.includes(g))) {
+    targetRole = "admin";
+  } else if (keycloakGroupsNames.some(g => editorGroups.includes(g))) {
+    targetRole = "member";
+  } else if (keycloakGroupsNames.some(g => viewerGroups.includes(g))) {
+    targetRole = "viewer";
+  } else if (keycloakGroupsNames.some(g => guestGroups.includes(g))) {
+    targetRole = "guest";
+  }
+
+  // Only update role if we determined a target role and it's different from current
+  if (targetRole && outlineUser.role !== targetRole) {
+    logger.info(`Updating ${outlineUser.email} role: ${outlineUser.role} → ${targetRole}`);
     try {
-      const { data } = await outlineRequest("/groups.create", { name });
-      outlineAllGroups.push(data);
+      await outlineRequest("/users.update_role", { id: userId, role: targetRole });
     } catch (err) {
-      logger.warn(`failed to create group ${name}: `, err);
+      logger.error(`Failed to update role for ${outlineUser.email}: `, err);
+      throw err;
     }
-  }
-  for (const name of groupsToJoin) {
-    const group = outlineAllGroups.find((g) => g.name === name);
-    if (!group) throw new Error("Invalid group: " + name);
-    await outlineRequest("/groups.add_user", { id: group.id, userId });
-  }
-  for (const name of groupsToLeave) {
-    const group = outlineAllGroups.find((g) => g.name === name);
-    if (!group) throw new Error("Invalid group: " + name);
-    await outlineRequest("/groups.remove_user", { id: group.id, userId });
   }
 }
 
@@ -199,7 +233,6 @@ async function keycloakRequest(path: string, body: any = null, retries = 1): Pro
   }
   
   try {
-    logger.info(`Sending ${method} request to Keycloak: ${url}`);
     const response = await fetch(
       url,
       {
@@ -247,7 +280,6 @@ async function refreshKeycloakToken() {
   const headers = new Headers();
   headers.append("content-type", "application/x-www-form-urlencoded");
   
-  logger.info("Refreshing Keycloak token");
   const res = await fetch(url, {
     method: "POST",
     body: data.toString(),
@@ -256,11 +288,9 @@ async function refreshKeycloakToken() {
   
   if (res.ok) {
     const data = JSON.parse(await res.text());
-    logger.info("Login to Keycloak successful using service account");
     KC_TOKEN = data.access_token;
     // Set token expiration time (subtract 60 seconds for safety margin)
     KC_TOKEN_EXPIRES_AT = Date.now() + (data.expires_in - 60) * 1000;
-    logger.info(`Token will expire at ${new Date(KC_TOKEN_EXPIRES_AT).toISOString()}`);
   } else {
     const text = await res.text();
     logger.error(`Login to Keycloak failed: ${text}`);
